@@ -684,10 +684,14 @@ def _collect_giro_serial(
                 text = raw.decode("latin-1", errors="replace")
                 parsed_rows = parse_giro_table(text, station, str(raw_path.relative_to(paths.root)))
                 records.extend(parsed_rows)
-                event.update({"status": "completed", "bytes": len(raw), "records": len(parsed_rows)})
+                event.update({"status": "completed", "bytes": len(raw), "records": len(parsed_rows),
+                              "started_at_utc": event["time_utc"],
+                              "time_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z")})
                 append_jsonl(log_path, event)
             except Exception as exc:
-                event.update({"status": "failed", "error": str(exc)})
+                event.update({"status": "failed", "error": str(exc),
+                              "started_at_utc": event["time_utc"],
+                              "time_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z")})
                 append_jsonl(log_path, event)
                 if not continue_on_error:
                     raise

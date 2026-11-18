@@ -12,6 +12,22 @@ from unittest.mock import MagicMock
 
 
 class FetchPlatformTests(unittest.TestCase):
+    def test_giro_completion_records_a_distinct_finish_timestamp(self):
+        from datetime import datetime, UTC, timedelta
+        start = datetime(2026, 11, 18, 18, tzinfo=UTC)
+        finish = start + timedelta(seconds=12)
+        with tempfile.TemporaryDirectory() as directory:
+            paths = collector.init_paths({"run": {}}, argparse.Namespace(output_dir=directory))
+            with patch.object(collector, "datetime", wraps=datetime) as clock, \
+                    patch.object(collector, "fetch_url", return_value=b""), \
+                    patch.object(collector, "resolve_giro_stations", return_value=["TR169"]):
+                clock.now.side_effect = [start, finish]
+                collector._collect_giro_serial({}, paths, start, start+timedelta(hours=1), 30)
+            events = [json.loads(line) for line in (paths.logs/"collection_events.jsonl").read_text().splitlines()]
+            self.assertEqual(events[0]["time_utc"], start.isoformat().replace('+00:00', 'Z'))
+            self.assertEqual(events[1]["started_at_utc"], events[0]["time_utc"])
+            self.assertEqual(events[1]["time_utc"], finish.isoformat().replace('+00:00', 'Z'))
+
     def test_live_auxiliary_failure_preserves_giro_and_is_logged(self):
         from datetime import datetime, UTC
         with tempfile.TemporaryDirectory() as directory:
