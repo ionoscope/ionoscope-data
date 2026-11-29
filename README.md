@@ -2,6 +2,18 @@
 
 ## Automatic live updates
 
+With `IONOSCOPE_INPUT_PROFILE=candidate-cs50-period-end-v1`, the live worker
+collects and publishes one station at a time and immediately requests its forecast
+before collecting the next station. Each publication atomically replaces the
+generation pointer while retaining other stations' committed features. Per-station
+collection watermarks prevent a fast station from advancing another station's
+download window. Shared drivers are collected on the first successful publication
+of the cycle and reused from that checkpoint for subsequent stations. GIRO request
+pacing remains unchanged. Failed station updates retain the previous generation;
+other stations continue. Foreground activity discovery still precedes the cycle,
+and external publication delays can still make a short-horizon target expire.
+Legacy input profiles retain the original batch preparation path.
+
 The infrastructure Compose stack runs `scripts/run_live_worker.py`: every 5
 minutes it rechecks selected GIRO stations and collects their observations, accumulating history through
 `incremental_update.py`, atomically publishes prepared features, then refreshes

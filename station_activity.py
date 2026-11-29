@@ -20,9 +20,10 @@ def activity_map(workspace: Path) -> dict | None:
         registry = json.loads(path.read_text(encoding='utf-8'))
         checked = parse_dt(registry['checked_at'])
         now = datetime.now(UTC)
-        fresh_check = checked and timedelta(0) <= now - checked <= timedelta(minutes=30)
         result = {}
         for row in registry['stations']:
+            row_checked = parse_dt(row.get('checked_at', registry['checked_at']))
+            fresh_check = row_checked and timedelta(0) <= now - row_checked <= timedelta(minutes=30)
             observation = parse_dt(row.get('last_observation'))
             active = bool(row['active'] and fresh_check and observation and
                           timedelta(0) <= now - observation <= timedelta(minutes=registry['max_age_minutes']))
@@ -31,6 +32,37 @@ def activity_map(workspace: Path) -> dict | None:
         return result
     except (OSError, ValueError, KeyError, TypeError):
         return {}
+
+
+def record_prepared_observation(workspace: Path, station: str, generation: Path) -> None:
+    """Renew only this station using a newly prepared, provenance-checked interval."""
+    path = workspace / 'station_registry.json'
+    if not path.exists():
+        return
+    from api.services import _read_latest_row
+    row = _read_latest_row(generation / 'features/stations' / f'{station}_features.csv')
+    start = parse_dt(row.get('time_utc') or row.get('timestamp'))
+    observation = parse_dt(row.get('foF2_source_timestamp'))
+    value = float(row.get('foF2', 'nan'))
+    now = datetime.now(UTC)
+    registry = json.loads(path.read_text(encoding='utf-8'))
+    if (not start or not observation or not math.isfinite(value) or value <= 0
+            or start + timedelta(minutes=15) > now
+            or not start <= observation < start + timedelta(minutes=15)
+            or not timedelta(0) <= now - observation <= timedelta(minutes=registry['max_age_minutes'])):
+        return
+    for item in registry['stations']:
+        if item['station'] == station:
+            item.update(active=True, reason='fresh_fof2', last_observation=observation.isoformat(),
+                        checked_at=now.isoformat(), diagnosis='fresh_fof2')
+    # Do not renew other rows' checks when advancing the file-level timestamp.
+    for item in registry['stations']:
+        item.setdefault('checked_at', registry['checked_at'])
+    registry['checked_at'] = now.isoformat()
+    registry['active_stations'] = sorted(item['station'] for item in registry['stations'] if item['active'])
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(registry, indent=2), encoding='utf-8')
+    temporary.replace(path)
 
 
 def assess_rows(rows: list[dict], now: datetime, max_age_minutes: float = 60) -> dict:

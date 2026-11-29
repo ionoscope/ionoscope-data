@@ -146,7 +146,7 @@ def _feature_file(station: str, *, include_inactive: bool = False) -> Path:
             return root / 'inactive' / f'{station}_features.csv'
         try:
             state = json.loads((root / "state.json").read_text(encoding="utf-8"))
-            if 'available_stations' in state and station not in state['available_stations']:
+            if not include_inactive and 'available_stations' in state and station not in state['available_stations']:
                 return root / 'not_prepared' / f'{station}_features.csv'
             return root / state["generation"] / "features" / "stations" / f"{station}_features.csv"
         except (OSError, ValueError, KeyError, TypeError):

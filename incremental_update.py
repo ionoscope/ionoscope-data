@@ -92,6 +92,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stations", required=True, help="Comma-separated stations; fixed for this workspace.")
     parser.add_argument("--dynamic-stations", action="store_true", help="Allow the operational station set to change.")
+    parser.add_argument('--refresh-station', help='Publish one station while retaining other station features (candidate profile only).')
+    parser.add_argument('--reuse-shared-sources', action='store_true', help='Collect only GIRO; reuse drivers from the committed checkpoint.')
     parser.add_argument("--workspace", default="live_data")
     parser.add_argument("--seed-dir", help="Existing collector output to use as initial history (first run only).")
     parser.add_argument("--config", default="config.toml")
@@ -109,6 +111,9 @@ def main() -> None:
     if args.overlap_hours <= 0 or args.initial_hours <= 0:
         parser.error("Collection windows must be positive")
     stations = sorted({s.strip().upper() for s in args.stations.split(",") if s.strip()})
+    selected = [args.refresh_station.upper()] if args.refresh_station else stations
+    if args.refresh_station and (selected[0] not in stations or args.input_profile != 'candidate-cs50-period-end-v1' or args.prepare_only):
+        parser.error('--refresh-station requires a selected station and a live candidate profile')
     if not stations or any(not s.replace("_", "").replace("-", "").isalnum() for s in stations):
         parser.error("Station codes must contain only letters, digits, underscores or hyphens")
     workspace = Path(args.workspace).resolve()
@@ -129,6 +134,14 @@ def main() -> None:
         cs_filter = args.cs_filter or state.get("cs_filter", "threshold")
         min_cs = args.min_cs if args.min_cs is not None else state.get("min_cs", 50.0)
         batches = [workspace / name for name in state["batches"]]
+        previous_generation = workspace / state.get('generation', 'not_prepared')
+        preserve_station_features = state.get('input_profile') == args.input_profile
+        station_ends = dict(state.get('station_last_end', {}))
+        previous_end = station_ends.get(selected[0], state['last_end']) if args.refresh_station else state['last_end']
+        if args.refresh_station and selected[0] not in state.get('stations', []):
+            previous_end = None
+        if args.reuse_shared_sources and not (previous_generation / 'data/processed').is_dir():
+            parser.error('--reuse-shared-sources requires a committed checkpoint')
         previous_batch_count = len(batches)
         if args.seed_dir:
             if batches:
@@ -149,8 +162,8 @@ def main() -> None:
         if state["last_end"] and end < utc(state["last_end"]):
             raise ValueError("End must not move the collection watermark backwards")
         if not args.prepare_only:
-            start = collection_start(end, utc(state["last_end"]) if state["last_end"] else None, args.overlap_hours)
-            if not state["last_end"]:
+            start = collection_start(end, utc(previous_end) if previous_end else None, args.overlap_hours)
+            if not previous_end:
                 start = end - timedelta(hours=args.initial_hours)
             if args.input_profile == 'candidate-cs50-period-end-v1' and (
                     state.get('input_profile') != args.input_profile or state['sources'] != args.sources):
@@ -158,9 +171,9 @@ def main() -> None:
             batch = workspace / "batches" / (end.strftime("%Y%m%dT%H%M%S") + "_" + uuid4().hex[:8])
             batch.mkdir(parents=True)
             config = batch / "collection.toml"
-            config.write_text(prepare_collection_config(Path(args.config), stations, batch, live=True), encoding="utf-8")
+            config.write_text(prepare_collection_config(Path(args.config), selected, batch, live=True), encoding="utf-8")
             print(f"Downloading {start.isoformat()} through {end.isoformat()}", flush=True)
-            run_command([sys.executable, "collect_hf_data.py", "--config", str(config), "--sources", args.sources,
+            run_command([sys.executable, "collect_hf_data.py", "--config", str(config), "--sources", 'giro' if args.reuse_shared_sources else args.sources,
                          "--start", start.isoformat(), "--end", end.isoformat()])
             batches.append(batch)
             state["last_end"] = end.isoformat()
@@ -191,13 +204,23 @@ def main() -> None:
             prepare_command.extend(['--station-set', str(selection)])
         if args.input_profile == 'candidate-cs50-period-end-v1':
             from data_preparation.candidate_inputs import prepare_live
-            prepare_live(generation / 'data', generation / 'normalized', generation / 'features', stations, end)
+            if args.refresh_station:
+                for name in ('features', 'normalized'):
+                    if preserve_station_features and (previous_generation / name).is_dir():
+                        shutil.copytree(previous_generation / name, generation / name, dirs_exist_ok=True)
+                # A missing new station output must never masquerade as a successful refresh.
+                (generation / 'features/stations' / f'{selected[0]}_features.csv').unlink(missing_ok=True)
+            prepare_live(generation / 'data', generation / 'normalized', generation / 'features', selected, end)
             cs_filter, min_cs = 'threshold', 50.0
         else:
             run_command(prepare_command)
         usable = stations
         if not args.prepare_only:
-            if args.dynamic_stations:
+            if args.refresh_station:
+                validate_generation(generation, selected, end)
+                retained = set(state.get('available_stations', [])) if preserve_station_features else set()
+                usable = sorted((retained & set(stations)) | set(selected))
+            elif args.dynamic_stations:
                 usable = []
                 for station in stations:
                     try:
@@ -212,6 +235,12 @@ def main() -> None:
         state['stations'] = stations
         state['sources'] = args.sources
         state['available_stations'] = usable
+        if args.refresh_station:
+            # Seed existing stations before advancing the global watermark.
+            for code in state.get('stations', []):
+                station_ends.setdefault(code, previous_end)
+            station_ends[selected[0]] = end.isoformat()
+            state['station_last_end'] = station_ends
         state["batches"] = [str(batch.relative_to(workspace)) for batch in batches]
         state["generation"] = str(generation.relative_to(workspace))
         state["cs_filter"] = cs_filter
@@ -221,11 +250,14 @@ def main() -> None:
         temporary = state_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
         temporary.replace(state_path)
+        if args.refresh_station:
+            from station_activity import record_prepared_observation
+            record_prepared_observation(workspace, selected[0], generation)
         # Produce a diagnostic response directly from the same Data API reader.
         from api import services
         services.DEFAULT_FEATURE_DIR = generation / "features"
         services.DEFAULT_FEATURE_STATION_DIR = generation / "features/stations"
-        for station in usable:
+        for station in selected if args.refresh_station else usable:
             latest = services.get_latest_features(station)
             payload = latest.model_dump(mode="json", exclude={"features"})
             print(json.dumps(payload), flush=True)

@@ -76,6 +76,8 @@ def refresh_forecasts(api_url: str, stations: list[str], timeout: float) -> list
 
 
 def run_cycle(args, stations: list[str]) -> list[dict]:
+    if os.getenv('IONOSCOPE_INPUT_PROFILE', 'legacy') == 'candidate-cs50-period-end-v1':
+        return run_station_pipeline(args, stations)
     command = [sys.executable, str(ROOT / 'incremental_update.py'),
                     '--stations', ','.join(stations), '--workspace', args.workspace,
                     '--sources', args.sources, '--initial-hours', str(args.initial_hours),
@@ -95,6 +97,43 @@ def run_cycle(args, stations: list[str]) -> list[dict]:
         if not stations:
             raise RuntimeError('Station observations expired during preparation; no forecasts scheduled')
     return refresh_forecasts(args.api_url, stations, args.http_timeout)
+
+
+def run_station_pipeline(args, stations: list[str]) -> list[dict]:
+    """Commit and forecast each station before collecting the next one.
+
+    Collection remains sequential and uses the existing shared GIRO rate limiter.
+    Only the first successful publication collects the shared external drivers.
+    """
+    results, errors = [], {}
+    shared_ready = False
+    for station in stations:
+        command = [sys.executable, str(ROOT / 'incremental_update.py'),
+            '--stations', ','.join(stations), '--dynamic-stations', '--refresh-station', station,
+            '--input-profile', 'candidate-cs50-period-end-v1', '--workspace', args.workspace,
+            '--sources', args.sources, '--initial-hours', str(args.initial_hours),
+            '--overlap-hours', str(args.overlap_hours)]
+        if shared_ready:
+            command.append('--reuse-shared-sources')
+        try:
+            run_job(command, args.job_timeout)
+            shared_ready = True
+            # Always validate the committed station at the actual issue time.
+            state = json.loads((Path(args.workspace) / 'state.json').read_text())
+            from api.services import forecast_ready
+            if not forecast_ready(Path(args.workspace) / state['generation'] / 'features/stations' / f'{station}_features.csv'):
+                raise RuntimeError('Station has no future target after preparation')
+            results.extend(refresh_forecasts(args.api_url, [station], args.http_timeout))
+            print(f'Station published and forecast: {station}', flush=True)
+        except ForecastBatchError as exc:
+            results.extend(exc.forecasts)
+            errors[station] = str(exc)
+        except Exception as exc:
+            errors[station] = str(exc)
+            print(f'Station update failed: {station}: {exc}', flush=True)
+    if errors:
+        raise ForecastBatchError(errors, results)
+    return results
 
 
 def select_candidates(path: Path, workspace: Path) -> list[str]:
